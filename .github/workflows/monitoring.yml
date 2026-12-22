@@ -279,6 +279,7 @@ jobs:
           metric 'up{job="taskboard"}' 1
           for i in {1..25}; do
             test "$(curl -sS -o /dev/null -w '%{http_code}' http://127.0.0.1:8888/api/tasks)" = 200
+            test "$(curl -sS -o /dev/null -w '%{http_code}' http://127.0.0.1:8888/api/tasks)" = 200
             test "$(curl -sS -o /dev/null -w '%{http_code}' http://127.0.0.1:8888/api/tasks/-1)" = 404
             sleep 2
           done
@@ -321,7 +322,7 @@ jobs:
 
           В requirements.txt добавила prometheus-fastapi-instrumentator. В app/main.py подключила сбор HTTP-метрик и endpoint /metrics. Адреса /metrics и /api/health исключила из этой статистики. В Prometheus добавила задачу taskboard, которая опрашивает app:8000/metrics.
 
-          Для проверки отправила 25 пар запросов. Список задач отвечал кодом 200, а запрос задачи с номером −1 возвращал 404. В Prometheus обе цели были в состоянии UP. На панели Grafana появились доступность 1, интенсивность запросов, линии для групп 2xx и 4xx и график p95.
+          Для проверки повторила 25 раз серию из двух запросов списка и одного запроса отсутствующей задачи. Список задач отвечал кодом 200, а запрос задачи с номером −1 возвращал 404. В Prometheus обе цели были в состоянии UP. На панели Grafana появились доступность 1, интенсивность запросов, линии для групп 2xx и 4xx и график p95.
 
           ![Панель Grafana с метриками FastAPI](screenshots/04-taskboard-http-metrics.png)
 
