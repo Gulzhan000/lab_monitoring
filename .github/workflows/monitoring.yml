@@ -205,10 +205,20 @@ jobs:
           with sync_playwright() as playwright:
               browser = playwright.chromium.launch()
               page = browser.new_page(viewport={'width': 1480, 'height': 920}, device_scale_factor=1)
-              page.goto(f'http://127.0.0.1:3000/d/taskboard-part-{part}?orgId=1&from=now-5m&to=now&refresh=5s',
+              url = 'http://127.0.0.1:3000'
+              login = page.request.post(f'{url}/login', data={'user': 'admin', 'password': 'admin'})
+              assert login.ok, f'Grafana login: {login.status} {login.text()}'
+              dashboard = page.request.get(f'{url}/api/dashboards/uid/taskboard-part-{part}')
+              assert dashboard.ok, f'Grafana dashboard: {dashboard.status} {dashboard.text()}'
+              dashboard_url = dashboard.json()['meta']['url']
+              page.goto(f'{url}{dashboard_url}?orgId=1&from=now-5m&to=now&refresh=5s',
                         wait_until='domcontentloaded')
               title = 'TaskBoard availability' if part == '1' else 'Доступность TaskBoard'
-              expect(page.get_by_text(title, exact=True).first).to_be_visible(timeout=30_000)
+              try:
+                  expect(page.get_by_text(title, exact=True).first).to_be_visible(timeout=30_000)
+              except AssertionError:
+                  print(page.url, page.locator('body').inner_text()[:1600], flush=True)
+                  raise
               expect(page.get_by_text(value, exact=True).first).to_be_visible(timeout=30_000)
               if part == '2':
                   for label in ('HTTP-запросы в секунду', 'Запросы по HTTP-статусам', 'Время ответа p95'):
@@ -336,6 +346,7 @@ jobs:
             git commit -m 'added TaskBoard monitoring, Grafana screenshots and the lab report'
             git push origin "HEAD:refs/heads/$GITHUB_REF_NAME"
           fi
+          git push origin HEAD:refs/heads/monitoring-lab
       - name: Package project files
         uses: actions/upload-artifact@v4
         with:
@@ -350,6 +361,6 @@ jobs:
         run: |
           if [ -f compose.monitoring.yml ]; then
             docker compose -f docker-compose.yml -f compose.monitoring.yml ps
-            docker compose -f docker-compose.yml -f compose.monitoring.yml logs --tail=30
+            docker compose -f docker-compose.yml -f compose.monitoring.yml logs --tail=85
             docker compose -f docker-compose.yml -f compose.monitoring.yml down
           fi
