@@ -12,7 +12,7 @@ permissions:
 jobs:
   verify:
     runs-on: ubuntu-24.04
-    timeout-minutes: 18
+    timeout-minutes: 14
     env:
       GF_AUTH_ANONYMOUS_ENABLED: 'true'
     steps:
@@ -106,6 +106,7 @@ jobs:
               environment:
                 - GF_AUTH_ANONYMOUS_ENABLED
                 - GF_AUTH_ANONYMOUS_ORG_ROLE=Viewer
+                - GF_SERVER_ROOT_URL=http://127.0.0.1:3000/
               volumes:
                 - grafana_data:/var/lib/grafana
                 - ./monitoring/grafana/provisioning:/etc/grafana/provisioning:ro
@@ -178,8 +179,8 @@ jobs:
       - name: Install browser for screenshots
         run: |
           python3 -m venv /tmp/taskboard-browser
-          /tmp/taskboard-browser/bin/pip install playwright==1.51.0
-          /tmp/taskboard-browser/bin/playwright install --with-deps chromium
+          /tmp/taskboard-browser/bin/pip install playwright
+          google-chrome --version
       - name: Check monitoring and capture Grafana
         shell: bash
         run: |
@@ -203,8 +204,12 @@ jobs:
 
           part, filename, value = sys.argv[1:]
           with sync_playwright() as playwright:
-              browser = playwright.chromium.launch()
+              browser = playwright.chromium.launch(channel='chrome')
               page = browser.new_page(viewport={'width': 1480, 'height': 920}, device_scale_factor=1)
+              page.on('pageerror', lambda error: print('Browser script error:', error, flush=True))
+              page.on('requestfailed', lambda request: print('Failed request:', request.url, request.failure, flush=True))
+              page.on('response', lambda response: print('Asset response:', response.status, response.url, flush=True)
+                      if response.status >= 400 and '/public/' in response.url else None)
               url = 'http://127.0.0.1:3000'
               login = page.request.post(f'{url}/login', data={'user': 'admin', 'password': 'admin'})
               assert login.ok, f'Grafana login: {login.status} {login.text()}'
@@ -348,6 +353,7 @@ jobs:
           fi
           git push origin HEAD:refs/heads/monitoring-lab
       - name: Package project files
+        if: always()
         uses: actions/upload-artifact@v4
         with:
           name: lab-monitoring-files
