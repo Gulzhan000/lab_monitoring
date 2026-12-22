@@ -1,0 +1,56 @@
+{
+  "uid": "taskboard-part-1",
+  "title": "TaskBoard Monitoring — Part 1",
+  "schemaVersion": 41,
+  "timezone": "browser",
+  "refresh": "5s",
+  "time": {
+    "from": "now-5m",
+    "to": "now"
+  },
+  "panels": [
+    {
+      "id": 1,
+      "title": "TaskBoard availability",
+      "type": "stat",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "prometheus"
+      },
+      "gridPos": {
+        "x": 2,
+        "y": 1,
+        "w": 20,
+        "h": 9
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "probe_success{job=\"taskboard-health\"}",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "prometheus"
+          },
+          "instant": true,
+          "range": false,
+          "legendFormat": ""
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short"
+        },
+        "overrides": []
+      },
+      "options": {
+        "reduceOptions": {
+          "calcs": [
+            "lastNotNull"
+          ]
+        },
+        "graphMode": "none",
+        "colorMode": "none"
+      }
+    }
+  ]
+}
