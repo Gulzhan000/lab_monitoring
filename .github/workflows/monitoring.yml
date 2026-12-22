@@ -11,12 +11,12 @@ permissions:
 
 jobs:
   verify:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     timeout-minutes: 18
     env:
       GF_AUTH_ANONYMOUS_ENABLED: 'true'
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
       - name: Prepare TaskBoard and monitoring
         shell: bash
         run: |
@@ -205,9 +205,6 @@ jobs:
           with sync_playwright() as playwright:
               browser = playwright.chromium.launch()
               page = browser.new_page(viewport={'width': 1480, 'height': 920}, device_scale_factor=1)
-              responses = []
-              page.on('response', lambda response: responses.append(response)
-                      if '/api/ds/query' in response.url else None)
               page.goto(f'http://127.0.0.1:3000/d/taskboard-part-{part}?orgId=1&from=now-5m&to=now&refresh=5s',
                         wait_until='domcontentloaded')
               title = 'TaskBoard availability' if part == '1' else 'Доступность TaskBoard'
