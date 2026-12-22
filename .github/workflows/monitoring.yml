@@ -1,0 +1,358 @@
+name: Verify TaskBoard monitoring
+
+on:
+  push:
+    paths:
+      - .github/workflows/monitoring.yml
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    timeout-minutes: 18
+    env:
+      GF_AUTH_ANONYMOUS_ENABLED: 'true'
+    steps:
+      - uses: actions/checkout@v4
+      - name: Prepare TaskBoard and monitoring
+        shell: bash
+        run: |
+          set -euo pipefail
+          git config user.name 'github-actions[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          if [ ! -f app/main.py ]; then
+            git fetch --no-tags --depth=1 https://github.com/sharton/taskboard.git 15feeb9e89b49eb232bf53ae55b25a11eca4a157
+            git archive FETCH_HEAD | tar --exclude=.github -xf -
+          fi
+          cp .env.example .env
+          printf '\n.env\n' >> .git/info/exclude
+          python3 - <<'PY'
+          from pathlib import Path
+          import re
+
+          env = Path('.env')
+          values = {
+              'APP_NAME': 'TaskBoard',
+              'DATABASE_URL': 'postgresql+psycopg://taskboard:taskboard@db:5432/taskboard',
+              'POSTGRES_DB': 'taskboard',
+              'POSTGRES_USER': 'taskboard',
+              'POSTGRES_PASSWORD': 'taskboard',
+          }
+          content = env.read_text()
+          for key, value in values.items():
+              content, count = re.subn(rf'^{key}=.*$', f'{key}={value}', content, flags=re.M)
+              if not count:
+                  content += f'\n{key}={value}\n'
+          env.write_text(content)
+          PY
+          mkdir -p monitoring/grafana/{dashboards,provisioning/datasources,provisioning/dashboards} screenshots
+          cat > monitoring/blackbox.yml <<'YAML'
+          modules:
+            http_2xx:
+              prober: http
+              timeout: 5s
+              http:
+                method: GET
+                valid_status_codes: [200]
+                preferred_ip_protocol: ip4
+          YAML
+          cat > monitoring/prometheus.yml <<'YAML'
+          global:
+            scrape_interval: 5s
+          scrape_configs:
+            - job_name: taskboard-health
+              metrics_path: /probe
+              params:
+                module: [http_2xx]
+              static_configs:
+                - targets: ['http://app:8000/api/health']
+              relabel_configs:
+                - source_labels: [__address__]
+                  target_label: __param_target
+                - source_labels: [__param_target]
+                  target_label: instance
+                - target_label: __address__
+                  replacement: blackbox:9115
+          YAML
+          cat > compose.monitoring.yml <<'YAML'
+          services:
+            app:
+              ports: !override
+                - '127.0.0.1:8888:8000'
+            prometheus:
+              image: prom/prometheus:v3.5.0
+              ports:
+                - '127.0.0.1:9090:9090'
+              volumes:
+                - ./monitoring/prometheus.yml:/etc/prometheus/prometheus.yml:ro
+                - prometheus_data:/prometheus
+              networks: [taskmaster-network]
+              depends_on: [blackbox]
+            blackbox:
+              image: prom/blackbox-exporter:v0.27.0
+              command: ['--config.file=/etc/blackbox/blackbox.yml']
+              ports:
+                - '127.0.0.1:9115:9115'
+              volumes:
+                - ./monitoring/blackbox.yml:/etc/blackbox/blackbox.yml:ro
+              networks: [taskmaster-network]
+            grafana:
+              image: grafana/grafana:12.1.1
+              ports:
+                - '127.0.0.1:3000:3000'
+              environment:
+                - GF_AUTH_ANONYMOUS_ENABLED
+                - GF_AUTH_ANONYMOUS_ORG_ROLE=Viewer
+              volumes:
+                - grafana_data:/var/lib/grafana
+                - ./monitoring/grafana/provisioning:/etc/grafana/provisioning:ro
+                - ./monitoring/grafana/dashboards:/var/lib/grafana/dashboards:ro
+              networks: [taskmaster-network]
+          volumes:
+            prometheus_data:
+            grafana_data:
+          YAML
+          cat > monitoring/grafana/provisioning/datasources/prometheus.yml <<'YAML'
+          apiVersion: 1
+          datasources:
+            - name: Prometheus
+              uid: prometheus
+              type: prometheus
+              access: proxy
+              url: http://prometheus:9090
+              isDefault: true
+              jsonData:
+                timeInterval: 5s
+          YAML
+          cat > monitoring/grafana/provisioning/dashboards/taskboard.yml <<'YAML'
+          apiVersion: 1
+          providers:
+            - name: TaskBoard
+              type: file
+              options:
+                path: /var/lib/grafana/dashboards
+          YAML
+          python3 - <<'PY'
+          import json
+          from pathlib import Path
+
+          source = {'type': 'prometheus', 'uid': 'prometheus'}
+          def panel(number, title, query, x, y, width, chart='timeseries', unit='short', legend=''):
+              stat = chart == 'stat'
+              return {
+                  'id': number, 'title': title, 'type': chart, 'datasource': source,
+                  'gridPos': {'x': x, 'y': y, 'w': width, 'h': 9},
+                  'targets': [{'refId': 'A', 'expr': query, 'datasource': source,
+                               'instant': stat, 'range': not stat, 'legendFormat': legend}],
+                  'fieldConfig': {'defaults': {'unit': unit}, 'overrides': []},
+                  'options': {'reduceOptions': {'calcs': ['lastNotNull']}, 'graphMode': 'none',
+                              'colorMode': 'none'} if stat else {},
+              }
+
+          def dashboard(part, panels):
+              uid = f'taskboard-part-{part}'
+              data = {'uid': uid, 'title': f'TaskBoard Monitoring — Part {part}',
+                      'schemaVersion': 41, 'timezone': 'browser', 'refresh': '5s',
+                      'time': {'from': 'now-5m', 'to': 'now'}, 'panels': panels}
+              path = Path('monitoring/grafana/dashboards') / f'{uid}.json'
+              path.write_text(json.dumps(data, indent=2, ensure_ascii=False) + '\n')
+
+          dashboard(1, [panel(1, 'TaskBoard availability', 'probe_success{job="taskboard-health"}',
+                              2, 1, 20, 'stat')])
+          dashboard(2, [
+              panel(1, 'Доступность TaskBoard', 'up{job="taskboard"}', 0, 0, 8, 'stat'),
+              panel(2, 'HTTP-запросы в секунду', 'sum(rate(http_requests_total{job="taskboard"}[1m]))',
+                    8, 0, 16, unit='reqps', legend='Все запросы'),
+              panel(3, 'Запросы по HTTP-статусам',
+                    'sum by (status) (rate(http_requests_total{job="taskboard"}[1m]))',
+                    0, 9, 12, unit='reqps', legend='{{status}}'),
+              panel(4, 'Время ответа p95',
+                    'histogram_quantile(0.95, sum by (le) (rate(http_request_duration_highr_seconds_bucket{job="taskboard"}[5m])))',
+                    12, 9, 12, unit='s', legend='p95'),
+          ])
+          PY
+          docker compose -f docker-compose.yml -f compose.monitoring.yml config --quiet
+      - name: Install browser for screenshots
+        run: |
+          python3 -m venv /tmp/taskboard-browser
+          /tmp/taskboard-browser/bin/pip install playwright==1.51.0
+          /tmp/taskboard-browser/bin/playwright install --with-deps chromium
+      - name: Check monitoring and capture Grafana
+        shell: bash
+        run: |
+          set -euo pipefail
+          dc() { docker compose -f docker-compose.yml -f compose.monitoring.yml "$@"; }
+          health() { curl -fsS --retry 25 --retry-all-errors --retry-delay 2 http://127.0.0.1:8888/api/health; }
+          metric() {
+            for attempt in {1..45}; do
+              if curl -fsSG --data-urlencode "query=$1" http://127.0.0.1:9090/api/v1/query |
+                 jq -e --arg value "$2" '.data.result | length == 1 and .[0].value[1] == $value' >/dev/null; then
+                echo "$1 = $2"
+                return
+              fi
+              sleep 2
+            done
+            return 1
+          }
+          cat > /tmp/taskboard-shot.py <<'PY'
+          import sys
+          from playwright.sync_api import sync_playwright, expect
+
+          part, filename, value = sys.argv[1:]
+          with sync_playwright() as playwright:
+              browser = playwright.chromium.launch()
+              page = browser.new_page(viewport={'width': 1480, 'height': 920}, device_scale_factor=1)
+              responses = []
+              page.on('response', lambda response: responses.append(response)
+                      if '/api/ds/query' in response.url else None)
+              page.goto(f'http://127.0.0.1:3000/d/taskboard-part-{part}?orgId=1&from=now-5m&to=now&refresh=5s',
+                        wait_until='domcontentloaded')
+              title = 'TaskBoard availability' if part == '1' else 'Доступность TaskBoard'
+              expect(page.get_by_text(title, exact=True).first).to_be_visible(timeout=30_000)
+              expect(page.get_by_text(value, exact=True).first).to_be_visible(timeout=30_000)
+              if part == '2':
+                  for label in ('HTTP-запросы в секунду', 'Запросы по HTTP-статусам', 'Время ответа p95'):
+                      expect(page.get_by_text(label, exact=True).first).to_be_visible()
+                  expect(page.get_by_text('4xx', exact=True).first).to_be_visible(timeout=30_000)
+                  expect(page.get_by_text('2xx', exact=True).first).to_be_visible(timeout=30_000)
+              page.screenshot(path=f'screenshots/{filename}.png', full_page=True, animations='disabled')
+          PY
+          shot() { /tmp/taskboard-browser/bin/python /tmp/taskboard-shot.py "$@"; }
+          dc up -d --build
+          dc ps
+          health
+          curl -fsS --retry 25 --retry-all-errors --retry-delay 2 http://127.0.0.1:3000/api/health
+          metric 'probe_success{job="taskboard-health"}' 1
+          shot 1 01-taskboard-up 1
+          dc stop app
+          metric 'probe_success{job="taskboard-health"}' 0
+          shot 1 02-taskboard-down 0
+          dc start app
+          health
+          metric 'probe_success{job="taskboard-health"}' 1
+          shot 1 03-taskboard-restored 1
+          python3 - <<'PY'
+          from pathlib import Path
+
+          requirements = Path('requirements.txt')
+          dependency = 'prometheus-fastapi-instrumentator==7.1.0'
+          if dependency not in requirements.read_text().splitlines():
+              requirements.write_text(requirements.read_text().rstrip() + '\n' + dependency + '\n')
+          main = Path('app/main.py')
+          app_line = 'app = FastAPI(title=settings.app_name, lifespan=lifespan)'
+          content = main.read_text()
+          if 'from prometheus_fastapi_instrumentator import Instrumentator' not in content:
+              assert content.count(app_line) == 1, 'FastAPI initialization changed upstream'
+              lines = content.splitlines(keepends=True)
+              import_at = next(i for i, line in enumerate(lines) if line.startswith('from fastapi'))
+              lines.insert(import_at, 'from prometheus_fastapi_instrumentator import Instrumentator\n')
+              content = ''.join(lines).replace(app_line, app_line + '\n\n' +
+                  'Instrumentator(\n'
+                  '    excluded_handlers=[r"^/metrics$", r"^/api/health$"],\n'
+                  ').instrument(app).expose(app, include_in_schema=False)')
+              main.write_text(content)
+          PY
+          cat >> monitoring/prometheus.yml <<'YAML'
+            - job_name: taskboard
+              metrics_path: /metrics
+              static_configs:
+                - targets: ['app:8000']
+          YAML
+          dc up -d --build app
+          health
+          dc restart prometheus
+          metric 'up{job="taskboard"}' 1
+          for i in {1..25}; do
+            test "$(curl -sS -o /dev/null -w '%{http_code}' http://127.0.0.1:8888/api/tasks)" = 200
+            test "$(curl -sS -o /dev/null -w '%{http_code}' http://127.0.0.1:8888/api/tasks/-1)" = 404
+            sleep 2
+          done
+          curl -fsS http://127.0.0.1:8888/metrics > /tmp/taskboard-metrics.txt
+          grep '^# TYPE http_requests_total counter' /tmp/taskboard-metrics.txt
+          grep '^# TYPE http_request_duration_highr_seconds histogram' /tmp/taskboard-metrics.txt
+          for query in 'sum(rate(http_requests_total{job="taskboard"}[1m]))' 'histogram_quantile(0.95, sum by (le) (rate(http_request_duration_highr_seconds_bucket{job="taskboard"}[5m])))'; do
+            curl -fsSG --data-urlencode "query=$query" http://127.0.0.1:9090/api/v1/query |
+              jq -e '.data.result[0].value[1] | tonumber | . > 0'
+          done
+          curl -fsS http://127.0.0.1:9090/api/v1/targets |
+            jq -e '[.data.activeTargets[] | select(.health == "up") | .labels.job] | sort == ["taskboard", "taskboard-health"]'
+          shot 2 04-taskboard-http-metrics 1
+      - name: Save report and results
+        run: |
+          cat > REPORT.md <<'REPORT'
+          # Мониторинг TaskBoard с Prometheus и Grafana
+
+          **Выполнила:** Ашуубаева Гулжан
+
+          ## Как был собран стенд
+
+          За основу взяла [проект TaskBoard](https://github.com/sharton/taskboard/tree/15feeb9e89b49eb232bf53ae55b25a11eca4a157). В отдельном файле compose.monitoring.yml добавила Prometheus, Blackbox Exporter и Grafana. Все три сервиса подключила к сети TaskBoard. Приложение проверила по адресу http://127.0.0.1:8888/api/health. Оно вернуло HTTP 200.
+
+          Grafana получила источник данных Prometheus по внутреннему адресу http://prometheus:9090. Обе панели Grafana подгружаются из файлов в monitoring/grafana. Стенд запустился в Docker Compose на исполнителе GitHub Actions. Скриншоты сняты в Chromium с работающих страниц Grafana во время проверок.
+
+          ## Часть 1. Проверка доступности
+
+          В monitoring/blackbox.yml настроила HTTP-проверку с ожидаемым кодом 200. В monitoring/prometheus.yml добавила задачу taskboard-health. Prometheus раз в пять секунд запрашивал результат проверки внутреннего адреса http://app:8000/api/health.
+
+          Сначала приложение работало и панель показала 1. Затем остановила контейнер app и дождалась значения 0. После повторного запуска app панель снова показала 1.
+
+          ![Работающее приложение, значение 1](screenshots/01-taskboard-up.png)
+
+          ![Приложение остановлено, значение 0](screenshots/02-taskboard-down.png)
+
+          ![Приложение восстановлено, значение 1](screenshots/03-taskboard-restored.png)
+
+          ## Часть 2. Метрики FastAPI
+
+          В requirements.txt добавила prometheus-fastapi-instrumentator. В app/main.py подключила сбор HTTP-метрик и endpoint /metrics. Адреса /metrics и /api/health исключила из этой статистики. В Prometheus добавила задачу taskboard, которая опрашивает app:8000/metrics.
+
+          Для проверки отправила 25 пар запросов. Список задач отвечал кодом 200, а запрос задачи с номером −1 возвращал 404. В Prometheus обе цели были в состоянии UP. На панели Grafana появились доступность 1, интенсивность запросов, линии для групп 2xx и 4xx и график p95.
+
+          ![Панель Grafana с метриками FastAPI](screenshots/04-taskboard-http-metrics.png)
+
+          ## Контрольные вопросы
+
+          1. **Для чего нужен Prometheus?** Он регулярно собирает и хранит метрики. По ним можно делать запросы за выбранное время.
+          2. **Для чего нужна Grafana?** Она выводит данные из Prometheus в виде чисел и графиков на панели.
+          3. **Что показывают значения probe_success?** 1 означает, что HTTP-проверка успешна. 0 означает, что она завершилась ошибкой.
+          4. **Чем отличаются две проверки?** Blackbox Exporter проверяет, отвечает ли заданный URL. Метрики FastAPI показывают число запросов, коды ответов и задержку по фактическим обращениям к приложению.
+          5. **Почему при HTTP 404 приложение может быть доступно?** Приложение приняло запрос и ответило, что запрошенный ресурс отсутствует.
+          6. **Что показывает p95?** Примерно 95% измеренных запросов завершились за это время или быстрее.
+
+          ## Повторный запуск
+
+          Скопируйте .env.example в .env. Для Docker задайте DATABASE_URL со значением postgresql+psycopg://taskboard:taskboard@db:5432/taskboard и POSTGRES_DB, POSTGRES_USER, POSTGRES_PASSWORD со значением taskboard. Остальные параметры можно оставить по образцу.
+
+          Запуск требует Docker Compose 2.24.4 или новее.
+
+          ~~~sh
+          docker compose -f docker-compose.yml -f compose.monitoring.yml up -d --build
+          ~~~
+
+          Grafana открывается на http://127.0.0.1:3000. Обе панели доступны в разделе Dashboards. Prometheus открывается на http://127.0.0.1:9090/targets. Чтобы остановить сервисы и сохранить данные в именованных томах, используйте те же параметры Compose с командой down.
+          REPORT
+          git add -A
+          if ! git diff --cached --quiet; then
+            git commit -m 'added TaskBoard monitoring, Grafana screenshots and the lab report'
+            git push origin "HEAD:refs/heads/$GITHUB_REF_NAME"
+          fi
+      - name: Package project files
+        uses: actions/upload-artifact@v4
+        with:
+          name: lab-monitoring-files
+          include-hidden-files: true
+          path: |
+            .
+            !.git/**
+            !.env
+      - name: Stop the services
+        if: always()
+        run: |
+          if [ -f compose.monitoring.yml ]; then
+            docker compose -f docker-compose.yml -f compose.monitoring.yml ps
+            docker compose -f docker-compose.yml -f compose.monitoring.yml logs --tail=30
+            docker compose -f docker-compose.yml -f compose.monitoring.yml down
+          fi
