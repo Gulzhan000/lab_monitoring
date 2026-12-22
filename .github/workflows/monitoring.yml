@@ -17,6 +17,8 @@ jobs:
       GF_AUTH_ANONYMOUS_ENABLED: 'true'
     steps:
       - uses: actions/checkout@v5
+        with:
+          fetch-depth: 0
       - name: Prepare TaskBoard and monitoring
         shell: bash
         run: |
